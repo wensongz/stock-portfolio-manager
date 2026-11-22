@@ -14,8 +14,8 @@ fn is_chinese_locale() -> bool {
 
 #[allow(dead_code)]
 struct Labels {
-    // macOS app-menu
     about_prefix: &'static str,
+    // macOS app-menu
     hide_prefix: &'static str,
     hide_others: &'static str,
     show_all: &'static str,
@@ -196,12 +196,22 @@ fn build_macos_menu(app: &AppHandle, l: &Labels) -> tauri::Result<Menu<tauri::Wr
 
 #[cfg(not(target_os = "macos"))]
 fn build_non_macos_menu(app: &AppHandle, l: &Labels) -> tauri::Result<Menu<tauri::Wry>> {
+    let package = app.package_info();
+    let about_text = format!("{} {}", l.about_prefix, package.name);
+    let about_metadata = tauri::menu::AboutMetadata {
+        name: Some(package.name.clone()),
+        version: Some(package.version.to_string()),
+        ..Default::default()
+    };
+
     // ── File menu ─────────────────────────────────────────────────────
     let file_menu = Submenu::with_items(
         app,
         l.file,
         true,
         &[
+            &PredefinedMenuItem::about(app, Some(&about_text), Some(about_metadata))?,
+            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::close_window(app, Some(l.close_window))?,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::quit(app, Some(l.quit_prefix))?,

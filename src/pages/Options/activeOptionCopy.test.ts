@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const projectRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
-test("native document copy preserves active option records as Excel cells, including expanded openings", () => {
+test("active HKD option records copy to Excel with short commission symbols, including expanded openings", () => {
   const probe = String.raw`
     import { Window } from "happy-dom";
     const dom = new Window({ url: "http://localhost" });
@@ -20,7 +20,7 @@ test("native document copy preserves active option records as Excel cells, inclu
     const React = await import("react");
     const { act } = React;
     const { createRoot } = await import("react-dom/client");
-    const account = { id: "a", name: "测试账户", market: "US", description: null,
+    const account = { id: "a", name: "测试账户", market: "HK", description: null,
       created_at: "2026-01-01", updated_at: "2026-01-01" };
     const contract = {
       id: "baba-open", account_id: "a", option_symbol: "BABA 15JAN27 160 C", underlying: "BABA",
@@ -34,7 +34,7 @@ test("native document copy preserves active option records as Excel cells, inclu
       if (command === "get_accounts") return [account];
       if (command === "get_option_contracts") return contracts;
       if (command === "get_option_review") return {
-        account_id: "a", currency: "USD", period_days: null, generated_at: "2026-11-15",
+        account_id: "a", currency: "HKD", period_days: null, generated_at: "2026-11-15",
         summary: { completed_campaigns: 0, active_campaigns: 0, gross_premium: 0, net_premium_pnl: 0,
           completed_gross_premium: 0, completed_net_premium_pnl: 0, retention_rate: null,
           annualized_yield_on_notional: null, worst_campaign: null },
@@ -70,7 +70,8 @@ test("native document copy preserves active option records as Excel cells, inclu
     await act(async () => card.querySelector('[aria-label="plus"]').click());
     const expanded = copyNode(table);
     const singleCell = copyNode(table.querySelector("tbody td"));
-    const result = { collapsed, expanded, singleCell };
+    const header = container.querySelector(".ant-tabs-extra-content").textContent;
+    const result = { collapsed, expanded, singleCell, header };
     await act(async () => root.unmount());
     const afterUnmount = copyNode(table);
     await dom.happyDOM.close();
@@ -80,6 +81,7 @@ test("native document copy preserves active option records as Excel cells, inclu
     cwd: projectRoot, encoding: "utf8", timeout: 30000,
   }));
 
+  assert.match(result.header, /货币单位：HKD/);
   assert.equal(result.collapsed.prevented, true);
   const headers = ["期权标识", "股票", "到期日", "行权价", "类型", "开仓合约数", "未平仓合约数", "开仓价", "开仓权利金", "佣金", "交易时间"];
   const summary = ["BABA 15JAN27 160 C", "BABA", "15JAN27", "$160.00", "Call", "-20", "-20", "$11.30", "$22,600", "$1.80", "2026-10-01"];

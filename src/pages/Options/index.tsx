@@ -598,10 +598,13 @@ export default function OptionsPage() {
       title: <span title="正数为佣金支出，负数为返佣；净权利金扣除净佣金支出。">佣金</span>,
       dataIndex: "commission",
       key: "commission",
-      width: 95,
+      width: 100,
       render: (v: number) => (
         <Text type="secondary">
-          {formatMoney(v === 0 ? 0 : -v, selectedAccountCurrency || "USD")}
+          {formatMoney(
+            v === 0 ? 0 : -v,
+            selectedAccountCurrency === "HKD" ? "$" : selectedAccountCurrency || "USD",
+          )}
         </Text>
       ),
     },
@@ -630,7 +633,7 @@ export default function OptionsPage() {
       title: "结果",
       dataIndex: "status",
       key: "result",
-      width: 75,
+      width: 70,
       render: (v: string, record) => {
         const hasCloseDetails = v === "closed" || record.close_details != null
           || record.children?.some(child => child.close_details != null || child.status === "closed");

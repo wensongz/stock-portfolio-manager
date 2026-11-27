@@ -61,6 +61,45 @@ fn cn_import_normalizes_mainland_prefixes_without_changing_other_markets() {
 }
 
 #[test]
+fn cn_historical_buys_reuse_zero_share_holding_without_an_opening_record() {
+    let db = database();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE accounts SET market='CN' WHERE id='a';
+             INSERT INTO holdings (id,account_id,symbol,name,market,shares,avg_cost,currency,created_at,updated_at)
+             VALUES ('zero-holding','a','sz002463','沪电股份','CN',0,0,'CNY','2026-11-01','2026-11-01');",
+        )
+        .unwrap();
+
+    let rows = (10..=13)
+        .map(|day| {
+            let key = day.to_string();
+            let mut row = buy(&key, 400.0);
+            row["external_id"] = json!(format!("buy-{day}"));
+            row["data"]["symbol"] = json!("sz002463");
+            row["data"]["name"] = json!("沪电股份");
+            row["data"]["market"] = json!("CN");
+            row["data"]["currency"] = json!("CNY");
+            row["data"]["traded_at"] = json!(format!("2026-06-{day}"));
+            row
+        })
+        .collect();
+    let preview = preview_import_batch(&db, &request("historical-buys", rows)).unwrap();
+    let applied = apply_all(&db, &preview);
+    for row in &applied.rows {
+        assert_eq!(row.status, "imported", "{:?}", row.error);
+    }
+    assert_eq!(shares(&db, "sz002463"), 1600.0);
+    let state = state::capture(&db.conn.lock().unwrap(), "a").unwrap();
+    assert_eq!(state.transactions.len(), 4);
+    assert!(state.transactions.iter().all(|trade| {
+        trade["holding_id"] == "zero-holding" && trade["transaction_type"] == "BUY"
+    }));
+}
+
+#[test]
 fn cn_cash_transfers_import_in_date_order_alongside_previously_imported_trades() {
     let db = database();
     db.conn

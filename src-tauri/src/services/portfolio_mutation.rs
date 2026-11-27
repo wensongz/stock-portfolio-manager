@@ -320,14 +320,8 @@ pub fn create_holding_in(conn: &Connection, input: &CreateHoldingInput) -> Resul
     })
 }
 
-/// Recover the existing balance of a legacy position that has no ledger yet.
-/// Its creation time is the only known baseline date; never backdate it merely
-/// to make a historical import pass.
-fn ensure_legacy_opening(
-    conn: &Connection,
-    holding_id: &str,
-    input: &CreateTransactionInput,
-) -> Result<(), String> {
+/// Recover a nonzero legacy balance without a ledger at its known baseline date.
+fn ensure_legacy_opening(conn: &Connection, input: &CreateTransactionInput) -> Result<(), String> {
     let has_history: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM transactions WHERE account_id=?1 AND UPPER(symbol)=UPPER(?2))",
         rusqlite::params![input.account_id, input.symbol],
@@ -336,13 +330,20 @@ fn ensure_legacy_opening(
     if has_history || input.transaction_type == "OPEN" {
         return Ok(());
     }
-    let created_at: String = conn
+    let opening: Option<(String, String)> = conn
         .query_row(
-            "SELECT created_at FROM holdings WHERE id=?1",
-            [holding_id],
-            |row| row.get(0),
+            "SELECT id, created_at FROM holdings
+             WHERE account_id=?1 AND UPPER(symbol)=UPPER(?2) AND shares<>0
+             ORDER BY created_at, id LIMIT 1",
+            rusqlite::params![input.account_id, input.symbol],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .optional()
         .map_err(|error| error.to_string())?;
+    let Some((holding_id, created_at)) = opening else {
+        // With no recorded shares, the ledger can start from zero.
+        return Ok(());
+    };
     if input.traded_at < created_at {
         return Err(
             "该持仓没有交易历史，成交时间早于已知期初日期；请先核查并补齐期初记录。".into(),
@@ -380,8 +381,8 @@ pub fn create_transaction_in(
         .map_err(|error| error.to_string())?;
 
     if !is_cash_symbol(&input.symbol) {
-        if let Some(id) = holding_id.as_deref() {
-            ensure_legacy_opening(conn, id, input)?;
+        if holding_id.is_some() {
+            ensure_legacy_opening(conn, input)?;
         }
     } else if input.transaction_type == "SELL" {
         validate_cash_withdrawal(conn, &input.account_id, &input.symbol, input.total_amount)?;
@@ -1246,7 +1247,12 @@ mod tests {
         let database = database_with_account();
         let mut conn = database.conn.lock().unwrap();
         let tx = conn.transaction().unwrap();
-        tx.execute("INSERT INTO holdings (id,account_id,symbol,name,market,shares,avg_cost,currency,created_at,updated_at) VALUES ('legacy','account-1','AAPL','Apple','US',10,20,'USD','2026-01-02','2026-01-02')", []).unwrap();
+        tx.execute_batch(
+            "INSERT INTO holdings (id,account_id,symbol,name,market,shares,avg_cost,currency,created_at,updated_at) VALUES
+             ('empty','account-1','aapl','Apple','US',0,0,'USD','2026-01-02','2026-01-02'),
+             ('legacy','account-1','AAPL','Apple','US',10,20,'USD','2026-01-02','2026-01-02');",
+        )
+        .unwrap();
         let error = create_transaction_in(
             &tx,
             &stock_transaction("BUY", 1.0, 10.0, 10.0, "2026-01-01"),

@@ -63,6 +63,21 @@ struct TransactionExportRow {
     notes: Option<String>,
 }
 
+const TRANSACTION_CSV_COLUMNS: [(&str, &str); 12] = [
+    ("交易日期", "traded_at"),
+    ("账户名", "account_name"),
+    ("股票代码", "symbol"),
+    ("股票名称", "name"),
+    ("市场", "market"),
+    ("买卖方向", "transaction_type"),
+    ("数量", "shares"),
+    ("价格", "price"),
+    ("金额", "total_amount"),
+    ("手续费", "commission"),
+    ("币种", "currency"),
+    ("备注", "notes"),
+];
+
 impl TransactionExportRow {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -227,21 +242,8 @@ pub fn export_transactions_csv(
     let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
 
     let mut wtr = WriterBuilder::new().from_writer(vec![]);
-    wtr.write_record([
-        "交易日期",
-        "账户名",
-        "股票代码",
-        "股票名称",
-        "市场",
-        "买卖方向",
-        "数量",
-        "价格",
-        "金额",
-        "手续费",
-        "币种",
-        "备注",
-    ])
-    .map_err(|e| e.to_string())?;
+    wtr.write_record(TRANSACTION_CSV_COLUMNS.map(|(label, _)| label))
+        .map_err(|e| e.to_string())?;
 
     let rows = stmt
         .query_map(
@@ -319,6 +321,7 @@ pub fn get_transactions_template() -> String {
 #[derive(Debug)]
 struct ParsedImportRow {
     row_number: usize,
+    raw: serde_json::Value,
     data: serde_json::Value,
 }
 
@@ -331,12 +334,7 @@ struct ParsedImport {
 fn parse_import_rows(content: &str, data_type: &str) -> Result<ParsedImport, String> {
     let mut rdr = csv::Reader::from_reader(content.as_bytes());
 
-    let headers: Vec<String> = rdr
-        .headers()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let headers = rdr.headers().map_err(|e| e.to_string())?.clone();
 
     // Required fields per data type
     let required_holdings = ["symbol", "shares", "avg_cost"];
@@ -348,8 +346,26 @@ fn parse_import_rows(content: &str, data_type: &str) -> Result<ParsedImport, Str
         _ => return Err(format!("不支持的导入数据类型: {data_type}")),
     };
 
-    let column_mapping: HashMap<String, String> =
-        headers.iter().map(|h| (h.clone(), h.clone())).collect();
+    let fields: Vec<&str> = headers
+        .iter()
+        .map(|header| {
+            if data_type != "transactions" {
+                return header;
+            }
+            TRANSACTION_CSV_COLUMNS
+                .iter()
+                .find(|(label, _)| *label == header)
+                .map(|(_, field)| *field)
+                // Keep the template column authoritative in a mixed-header file.
+                .filter(|field| !headers.iter().any(|header| header == *field))
+                .unwrap_or(header)
+        })
+        .collect();
+    let column_mapping: HashMap<String, String> = headers
+        .iter()
+        .zip(&fields)
+        .map(|(header, &field)| (header.to_string(), field.to_string()))
+        .collect();
 
     let mut preview_data: Vec<serde_json::Value> = Vec::new();
     let mut valid_import_rows: Vec<ParsedImportRow> = Vec::new();
@@ -362,10 +378,10 @@ fn parse_import_rows(content: &str, data_type: &str) -> Result<ParsedImport, Str
         total_rows += 1;
         let row_num = i + 2; // 1-indexed, +1 for header
 
-        let row_map: serde_json::Map<String, serde_json::Value> = headers
+        let row_map: serde_json::Map<String, serde_json::Value> = fields
             .iter()
             .zip(record.iter())
-            .map(|(h, v)| (h.clone(), serde_json::Value::String(v.to_string())))
+            .map(|(&field, value)| (field.to_string(), value.into()))
             .collect();
 
         // Validate required fields
@@ -404,6 +420,13 @@ fn parse_import_rows(content: &str, data_type: &str) -> Result<ParsedImport, Str
             }
             valid_import_rows.push(ParsedImportRow {
                 row_number: row_num,
+                raw: serde_json::Value::Object(
+                    headers
+                        .iter()
+                        .zip(record.iter())
+                        .map(|(header, value)| (header.to_string(), value.into()))
+                        .collect(),
+                ),
                 data: row,
             });
         }
@@ -501,6 +524,11 @@ pub fn preview_csv_import_batch(
 ) -> Result<crate::models::import_batch::ImportBatch, String> {
     use crate::models::import_batch::{ImportBatchRequest, ImportBatchRowInput};
     let parsed = parse_import_rows(content, data_type)?;
+    let uses_exported_amount = parsed
+        .preview
+        .column_mapping
+        .get("金额")
+        .is_some_and(|field| field == "total_amount");
     let account_market: String = db
         .conn
         .lock()
@@ -513,8 +541,10 @@ pub fn preview_csv_import_batch(
         .map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
     for row in parsed.valid_rows {
-        let raw = row.data.clone();
+        let raw = row.raw;
         let mut data = row.data;
+        let has_explicit_exported_amount =
+            uses_exported_amount && !extract_str(&data, "total_amount").is_empty();
         let market = match extract_str(&data, "market") {
             "" => account_market.clone(),
             value => value.to_string(),
@@ -552,7 +582,10 @@ pub fn preview_csv_import_batch(
                 }
             }
         }
-        if data_type == "transactions" && data["total_amount"].as_f64() == Some(0.0) {
+        if data_type == "transactions"
+            && !has_explicit_exported_amount
+            && data["total_amount"].as_f64() == Some(0.0)
+        {
             if let (Some(shares), Some(price)) = (data["shares"].as_f64(), data["price"].as_f64()) {
                 data["total_amount"] = serde_json::json!(shares * price);
             }
@@ -580,7 +613,7 @@ pub fn preview_csv_import_batch(
             source: "generic-csv".into(),
             file_name: file_name.into(),
             source_content: content.into(),
-            parser_version: "3".into(),
+            parser_version: "4".into(),
             kind: data_type.into(),
             rows,
         },
@@ -697,6 +730,88 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&transaction_row[11], "");
+    }
+
+    #[test]
+    fn exported_transactions_csv_can_be_imported_into_selected_account() {
+        let db = database_with_account();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO accounts (id, name, market, created_at, updated_at)
+                 VALUES ('target', 'Target', 'CN', '2026-09-03', '2026-09-03');
+                 INSERT INTO transactions
+                 (id, account_id, symbol, name, market, transaction_type, shares, price,
+                  total_amount, commission, currency, traded_at, notes, created_at)
+                 VALUES ('trade', 'account-1', '600000', '测试股票', 'CN', 'BUY', 100, 10,
+                         0, 2, 'CNY', '2026-09-03T00:00:00.000Z', '测试,备注', '2026-09-03');",
+            )
+            .unwrap();
+        let exported = export_transactions_csv(&db, "", "", &no_filters()).unwrap();
+        let csv = format!("\u{feff}{exported}");
+
+        let preview = parse_import_csv(&csv, "transactions").unwrap();
+        assert!(preview.error_rows.is_empty(), "{:?}", preview.error_rows);
+        assert_eq!(preview.valid_rows, 1);
+        assert_eq!(preview.column_mapping["交易日期"], "traded_at");
+        assert_eq!(preview.preview_data[0]["account_name"], "Import");
+
+        let duplicate = preview_csv_import_batch(
+            &db,
+            &csv,
+            "transactions",
+            "account-1",
+            "test.csv",
+            "duplicate-test",
+        )
+        .unwrap();
+        assert_eq!(duplicate.rows[0].status, "suspected");
+
+        let batch =
+            preview_csv_import_batch(&db, &csv, "transactions", "target", "test.csv", "test")
+                .unwrap();
+        assert_eq!(batch.rows[0].raw["金额"], "0");
+        let applied = crate::services::import_batch::apply_import_batch(
+            &db,
+            &batch.id,
+            &[batch.rows[0].key.clone()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            applied.rows[0].status, "imported",
+            "{:?}",
+            applied.rows[0].error
+        );
+        let amount_and_notes: (f64, f64, String, String) = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT total_amount, commission, name, notes FROM transactions
+                 WHERE account_id = 'target' AND symbol = '600000' AND currency = 'CNY'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            amount_and_notes,
+            (0.0, 2.0, "测试股票".into(), "测试,备注".into())
+        );
+    }
+
+    #[test]
+    fn transaction_import_prefers_template_column_when_alias_is_also_present() {
+        let csv = concat!(
+            "traded_at,symbol,transaction_type,shares,price,数量\n",
+            "2026-09-03,AAPL,BUY,10,20,5\n",
+        );
+
+        let preview = parse_import_csv(csv, "transactions").unwrap();
+
+        assert_eq!(preview.valid_rows, 1);
+        assert_eq!(preview.preview_data[0]["shares"], "10");
     }
 
     #[test]
